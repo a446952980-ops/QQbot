@@ -732,7 +732,7 @@ async def generate_music(
     title: str,
     lyrics: str,
     tags: str,
-    mv: str = "sonic-v6",
+    mv: str = "sonic-v6-1",
     negative_tags: str | None = None,
     style_weight: float | None = None,
     weirdness_constraint: float | None = None,
