@@ -30,6 +30,11 @@ _turn_store: dict[int, deque[tuple[int, str, str]]] = defaultdict(
 _background_store: dict[int, deque[tuple[int, str]]] = defaultdict(
     lambda: deque(maxlen=MAX_BACKGROUND_MESSAGES)
 )
+# 回执类 background：不占普通 background 的 10 条窗口。
+# 条目为 (写入时间, 产生该回执的 @ 轮次时间, 文本)；对应 @ 滚出轮次窗口后一起丢弃。
+_receipt_store: dict[int, list[tuple[int, int, str]]] = defaultdict(list)
+# 已提交、但对应 @ 轮次尚未 append_turn 的 origin timestamp（生图可能早于本轮落盘）
+_pending_receipt_origins: dict[int, set[int]] = defaultdict(set)
 # 已压缩的历史摘要（每群一条，代表该群更早的对话记忆）
 _summary_store: dict[int, str] = {}
 # 正在后台压缩中的群，避免重复触发
@@ -77,6 +82,7 @@ def _load_persisted() -> None:
         return
     loaded_turns: dict[int, deque[tuple[int, str, str]]] = {}
     loaded_background: dict[int, deque[tuple[int, str]]] = {}
+    loaded_receipts: dict[int, list[tuple[int, int, str]]] = {}
     loaded_summary: dict[int, str] = {}
     for key, value in raw.items():
         try:
@@ -85,6 +91,7 @@ def _load_persisted() -> None:
             continue
         raw_turns = value.get("turns", []) if isinstance(value, dict) else value
         raw_background = value.get("background", []) if isinstance(value, dict) else []
+        raw_receipts = value.get("receipts", []) if isinstance(value, dict) else []
         raw_summary = value.get("summary", "") if isinstance(value, dict) else ""
         if not isinstance(raw_turns, list):
             continue
@@ -111,10 +118,30 @@ def _load_persisted() -> None:
                 loaded_background[gid] = deque(
                     background[-MAX_BACKGROUND_MESSAGES:], maxlen=MAX_BACKGROUND_MESSAGES
                 )
+        if isinstance(raw_receipts, list):
+            receipts: list[tuple[int, int, str]] = []
+            live_origins = {ts for ts, _, _ in turns[-MAX_TURNS:]}
+            for item in raw_receipts:
+                if not (isinstance(item, (list, tuple)) and len(item) >= 3):
+                    continue
+                timestamp, origin_ts, content = item[0], item[1], item[2]
+                if not (
+                    isinstance(timestamp, int | float)
+                    and isinstance(origin_ts, int | float)
+                    and isinstance(content, str)
+                ):
+                    continue
+                origin_ts = int(origin_ts)
+                if origin_ts not in live_origins:
+                    continue
+                receipts.append((int(timestamp), origin_ts, content))
+            if receipts:
+                loaded_receipts[gid] = receipts
         if isinstance(raw_summary, str) and raw_summary.strip():
             loaded_summary[gid] = raw_summary.strip()
     _turn_store.update(loaded_turns)
     _background_store.update(loaded_background)
+    _receipt_store.update(loaded_receipts)
     _summary_store.update(loaded_summary)
 
 
@@ -122,16 +149,22 @@ def _save_persisted() -> None:
     data_dir, path = _persist_paths()
     data_dir.mkdir(parents=True, exist_ok=True)
     payload: dict[str, dict] = {}
-    for gid in set(_turn_store) | set(_background_store) | set(_summary_store):
+    for gid in set(_turn_store) | set(_background_store) | set(_receipt_store) | set(_summary_store):
         turns = _turn_store.get(gid)
         background = _background_store.get(gid)
+        receipts = _receipt_store.get(gid)
         summary = _summary_store.get(gid)
-        if not (turns or background or summary):
+        if not (turns or background or receipts or summary):
             continue
         entry: dict = {
             "turns": [[timestamp, user, assistant] for timestamp, user, assistant in turns or ()],
             "background": [[timestamp, content] for timestamp, content in background or ()],
         }
+        if receipts:
+            entry["receipts"] = [
+                [timestamp, origin_ts, content]
+                for timestamp, origin_ts, content in receipts
+            ]
         if summary:
             entry["summary"] = summary
         payload[str(gid)] = entry
@@ -163,7 +196,7 @@ def _substitute_forward_blocks(message: BaseMessage, blocks: list[str]) -> BaseM
 def history_as_messages(
     group_id: int, *, omit_forward_ids: frozenset[str] = frozenset()
 ) -> list[HumanMessage | AIMessage]:
-    """Replay @ turns and up to 10 non-@ group messages in event-time order.
+    """Replay @ turns, receipts, and up to 10 non-@ group messages in event-time order.
 
     omit_forward_ids：当前消息新引用的转发 id。这些转发此前写入上下文的
     展开副本在本次渲染中临时替换为占位符（当前消息内保留完整展开）。
@@ -171,8 +204,9 @@ def history_as_messages(
     with _lock:
         turns = _turn_store.get(group_id)
         background = _background_store.get(group_id)
+        receipts = _receipt_store.get(group_id)
         summary = _summary_store.get(group_id)
-        if not turns and not background and not summary:
+        if not turns and not background and not receipts and not summary:
             return []
         omit_blocks: list[str] = []
         if omit_forward_ids:
@@ -186,6 +220,9 @@ def history_as_messages(
             events.append(
                 (timestamp, 2, AIMessage(content=_clean_cached_assistant_content(assistant_content)))
             )
+        # 回执按真实写入时间插入；同秒时排在对应 @ 回复之后
+        for timestamp, _origin_ts, content in receipts or ():
+            events.append((timestamp, 3, HumanMessage(content=content)))
         messages = [message for _, _, message in sorted(events, key=lambda item: item[:2])]
         if omit_blocks:
             messages = [_substitute_forward_blocks(msg, omit_blocks) for msg in messages]
@@ -199,10 +236,12 @@ def history_texts(group_id: int) -> tuple[list[str], list[str]]:
     with _lock:
         turns = list(_turn_store.get(group_id) or ())
         background = list(_background_store.get(group_id) or ())
+        receipts = list(_receipt_store.get(group_id) or ())
     user_side = [
         text
         for _, text in sorted(
             [(ts, content) for ts, content in background]
+            + [(ts, content) for ts, _, content in receipts]
             + [(ts, user) for ts, user, _ in turns],
             key=lambda item: item[0],
         )
@@ -215,8 +254,8 @@ def known_group_ids() -> list[int]:
     """只读：当前有上下文记录的群号。"""
     with _lock:
         return sorted(
-            gid for gid in set(_turn_store) | set(_background_store)
-            if _turn_store.get(gid) or _background_store.get(gid)
+            gid for gid in set(_turn_store) | set(_background_store) | set(_receipt_store)
+            if _turn_store.get(gid) or _background_store.get(gid) or _receipt_store.get(gid)
         )
 
 
@@ -225,7 +264,9 @@ def user_texts_since(group_id: int, since_ts: int) -> list[str]:
     with _lock:
         turns = list(_turn_store.get(group_id) or ())
         background = list(_background_store.get(group_id) or ())
+        receipts = list(_receipt_store.get(group_id) or ())
     items = [(ts, content) for ts, content in background if ts >= since_ts]
+    items += [(ts, content) for ts, _, content in receipts if ts >= since_ts]
     items += [(ts, user) for ts, user, _ in turns if ts >= since_ts]
     return [text for _, text in sorted(items, key=lambda item: item[0])]
 
@@ -248,11 +289,69 @@ def _clean_cached_assistant_content(content: str) -> str:
     return "\n".join(lines).strip()
 
 
+def _live_turn_timestamps(group_id: int) -> set[int]:
+    return {ts for ts, _, _ in (_turn_store.get(group_id) or ())}
+
+
+def latest_turn_timestamp(group_id: int) -> int | None:
+    """只读：该群当前轮次窗口里最近一条 @ 的时间戳。"""
+    with _lock:
+        turns = _turn_store.get(int(group_id))
+        if not turns:
+            return None
+        return int(turns[-1][0])
+
+
+def _prune_receipts_locked(group_id: int) -> None:
+    """丢掉对应 @ 已不在轮次窗口、且也不再处于提交中的回执。调用方须持有 _lock。"""
+    live = _live_turn_timestamps(group_id)
+    pending = _pending_receipt_origins.get(group_id) or set()
+    # pending 只在对应 @ 落盘（append_turn）或清空时移除；不能按时间戳猜测，
+    # 否则延迟到达、event_time 早于窗口内最旧一轮的 @ 会把尚未落盘的回执误删。
+    receipts = _receipt_store.get(group_id)
+    if not receipts:
+        return
+    kept = [
+        item
+        for item in receipts
+        if item[1] in live or item[1] in pending
+    ]
+    if kept:
+        _receipt_store[group_id] = kept
+    else:
+        _receipt_store.pop(group_id, None)
+
+
+def mark_receipt_origin(group_id: int, origin_turn_ts: int) -> None:
+    """登记：该 @ 轮次已提交回执类任务，回执可在 append_turn 之前写入。"""
+    with _lock:
+        _pending_receipt_origins[int(group_id)].add(int(origin_turn_ts))
+
+
+def append_receipt_background(
+    group_id: int, timestamp: int, origin_turn_ts: int, content: str
+) -> None:
+    """写入回执 background：不随普通 background 窗口滚出，随对应 @ 轮次一起保留/丢弃。"""
+    gid = int(group_id)
+    with _lock:
+        _receipt_store[gid].append((int(timestamp), int(origin_turn_ts), content))
+        _prune_receipts_locked(gid)
+        try:
+            _save_persisted()
+        except OSError:
+            pass
+
+
 def append_turn(
     group_id: int, timestamp: int, user_content: str, assistant_combined: str
 ) -> None:
     with _lock:
-        _turn_store[group_id].append((timestamp, user_content, assistant_combined))
+        gid = int(group_id)
+        _turn_store[gid].append((timestamp, user_content, assistant_combined))
+        pending = _pending_receipt_origins.get(gid)
+        if pending is not None:
+            pending.discard(int(timestamp))
+        _prune_receipts_locked(gid)
         try:
             _save_persisted()
         except OSError:
@@ -262,10 +361,23 @@ def append_turn(
 def clear_group_turns(group_id: int) -> None:
     """清空该群的 @ 轮次上下文，保留 background（供 mode 切换类指令使用）。"""
     with _lock:
-        _forward_blocks.pop(int(group_id), None)  # 转发内容可能原在轮次里，清掉防止占位符遮蔽
-        turns = _turn_store.get(group_id)
+        gid = int(group_id)
+        _forward_blocks.pop(gid, None)  # 转发内容可能原在轮次里，清掉防止占位符遮蔽
+        turns = _turn_store.get(gid)
+        receipts = _receipt_store.get(gid)
+        pending = _pending_receipt_origins.get(gid)
+        changed = False
         if turns:
             turns.clear()
+            changed = True
+        if receipts:
+            receipts.clear()
+            _receipt_store.pop(gid, None)
+            changed = True
+        if pending:
+            pending.clear()
+            changed = True
+        if changed:
             try:
                 _save_persisted()
             except OSError:
@@ -276,14 +388,22 @@ def clear_group_all(group_id: int) -> None:
     """清空该群全部上下文（turns + background）。"""
     with _lock:
         _forward_blocks.pop(int(group_id), None)
-        turns = _turn_store.get(group_id)
-        background = _background_store.get(group_id)
-        if not turns and not background:
+        gid = int(group_id)
+        turns = _turn_store.get(gid)
+        background = _background_store.get(gid)
+        receipts = _receipt_store.get(gid)
+        pending = _pending_receipt_origins.get(gid)
+        if not turns and not background and not receipts and not pending:
             return
         if turns:
             turns.clear()
         if background:
             background.clear()
+        if receipts:
+            receipts.clear()
+            _receipt_store.pop(gid, None)
+        if pending:
+            pending.clear()
         try:
             _save_persisted()
         except OSError:
@@ -435,14 +555,17 @@ def get_summary(group_id: int) -> str | None:
 def _render_transcript(
     background: list[tuple[int, str]],
     turns: list[tuple[int, str, str]],
+    receipts: list[tuple[int, int, str]] | None = None,
 ) -> str:
-    """把 background 与 @ turns 按事件时间合并排序，渲染成可读的时序文本，供压缩模型使用。"""
+    """把 background、回执与 @ turns 按事件时间合并排序，渲染成可读的时序文本，供压缩模型使用。"""
     events: list[tuple[int, int, str]] = []
     for ts, content in background:
         events.append((ts, 0, f"[群聊（未@我）] {content}"))
     for ts, user, assistant in turns:
         events.append((ts, 1, f"[@我的消息] {user}"))
         events.append((ts, 2, f"[我的回复] {_clean_cached_assistant_content(assistant)}"))
+    for ts, _origin_ts, content in receipts or ():
+        events.append((ts, 3, f"[回执] {content}"))
     events.sort(key=lambda item: (item[0], item[1]))
     lines: list[str] = []
     for idx, (ts, _, text) in enumerate(events, 1):
@@ -462,8 +585,9 @@ def try_begin_compression(group_id: int, *, force: bool = False) -> dict | None:
             return None
         turns = list(_turn_store.get(group_id) or ())
         background = list(_background_store.get(group_id) or ())
+        receipts = list(_receipt_store.get(group_id) or ())
         prev_summary = _summary_store.get(group_id)
-        if not (turns or background or prev_summary):
+        if not (turns or background or receipts or prev_summary):
             return None
         if not force and len(turns) < MAX_TURNS:
             return None
@@ -471,8 +595,9 @@ def try_begin_compression(group_id: int, *, force: bool = False) -> dict | None:
     return {
         "turns": turns,
         "background": background,
+        "receipts": receipts,
         "summary": prev_summary,
-        "transcript": _render_transcript(background, turns),
+        "transcript": _render_transcript(background, turns, receipts),
     }
 
 
@@ -496,6 +621,15 @@ def finish_compression(group_id: int, summary: str, snapshot: dict) -> None:
                 (b for b in current_bg if id(b) not in old_ids),
                 maxlen=MAX_BACKGROUND_MESSAGES,
             )
+        current_receipts = _receipt_store.get(group_id)
+        if current_receipts is not None:
+            old_ids = {id(r) for r in snapshot.get("receipts") or ()}
+            kept = [r for r in current_receipts if id(r) not in old_ids]
+            if kept:
+                _receipt_store[group_id] = kept
+            else:
+                _receipt_store.pop(group_id, None)
+        _prune_receipts_locked(group_id)
         try:
             _save_persisted()
         except OSError:

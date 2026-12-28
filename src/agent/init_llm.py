@@ -16,11 +16,15 @@ from langchain.messages import SystemMessage
 
 from .conversation_history import (
     abort_compression,
+    append_receipt_background,
     append_turn,
     build_assistant_combined_for_cache,
     extract_final_assistant_text,
+    extract_plain_tool_texts_from_messages,
     finish_compression,
     history_as_messages,
+    latest_turn_timestamp,
+    mark_receipt_origin,
     try_begin_compression,
 )
 from .group_prompt import get_active_prompt_name, get_prompt_text
@@ -34,12 +38,15 @@ from .tools import (
     current_image_urls,
     current_music_cards,
     current_sender_id,
+    current_turn_timestamp,
     fresh_tools_lst,
     interjection_tools_lst,
     is_music_enabled,
+    qq_send_group_msg_image,
     tools_lst,
     voice_turn_tools_lst,
 )
+from ..qq_ws_context import current_qq_websocket
 from ..tts.breeze import ensure_lazy_instructions
 from ..tts.breeze import synthesize_to_mp3 as _breeze_synthesize_to_mp3
 
@@ -128,6 +135,87 @@ def _build_music_completed_human_content(group_id: int, song_info: dict) -> str:
         f"- 实际生成: {song_info.get('generated', '')} 条\n"
         f"- 歌词（节选）: {song_info.get('lyrics_preview', '')}\n"
         "请以人设口吻自由地在群里说一句「唱完了」或对这首歌的感想（1 条消息即可）。"
+    )
+
+
+_IMAGE_COMPLETED_PROMPT = """
+这是一次生图任务的回执：你刚才在本群提交的后台生图已经结束（成功或失败）。
+只要已经生成出图片，回执后面会附上这些图给你看；若发送到群聊失败，你可以补发。
+生成失败时没有新图。
+
+请以符合人设的口吻，在群里发对应的完成或失败消息：
+- 成功：可以说画好了、随口点评画面，或 @ 原请求者；不要假装还在生成。
+- 失败：如实说没画出来，不要编造画面内容，也不要立刻再开一次生图。
+用 1 条 qq_send_group_msg 发出即可；情绪合适时顺手带一张 qq_send_group_emotion_face2（一次一张）。
+本轮不要调用 generate_image。最终无工具文本不会被发送，必须通过工具把话说出去。
+"""
+
+
+def _build_image_completed_human_content(
+    *,
+    group_id: int,
+    sender_id: int | None,
+    prompt: str,
+    success: bool,
+    image_urls: list[str],
+    error: str = "",
+    image_sent: bool = False,
+) -> str:
+    status = "成功" if success else "失败"
+    lines = [
+        f"【生图任务回执 — {status}】",
+        "这是系统在后台生图结束后发给你的回执，不是群友新发的 @。",
+        f"- group_id: {group_id}",
+        f"- sender_id: {sender_id if sender_id is not None else '未知'}",
+        f"- prompt: {prompt}",
+        f"- 状态: {status}",
+    ]
+    if image_urls:
+        lines.append(
+            "- 图片已发送到群聊" if image_sent else "- 图片已生成，但发送到群聊失败"
+        )
+        lines.append("- 生成图片 URL：")
+        lines.extend(f"  {idx}. {url}" for idx, url in enumerate(image_urls, 1))
+        lines.append("下面附上刚生成的图片，请先看一眼再说话。")
+    if success:
+        lines.append("请以人设口吻发一条完成消息；需要时可 @ 原请求者。")
+    else:
+        if error:
+            lines.append(f"- 失败原因: {error}")
+        if image_urls and not image_sent:
+            lines.append("如仍可发送，可用 qq_send_group_msg_image 把图补发到群里。")
+        lines.append("请以人设口吻发一条失败说明，不要假装已经画出。")
+    return "\n".join(lines) + "\n"
+
+
+def _record_image_followup_context(
+    *,
+    group_id: int,
+    prompt: str,
+    success: bool,
+    image_urls: list[str],
+    spoken: str,
+    origin_turn_ts: int,
+    error: str = "",
+) -> None:
+    """把生图回执结果和模型实际发出的话写入回执 background，绑定到产生它的 @ 轮次。"""
+    status = "成功" if success else "失败"
+    parts = [
+        "【自己发送的消息：生图任务回执】",
+        f"状态: {status}",
+        f"prompt: {prompt}",
+    ]
+    if error:
+        parts.append(f"原因: {error}")
+    for url in image_urls:
+        parts.append(f"[图片 {url}]")
+    if spoken.strip():
+        parts.append(f"内容: {spoken.strip()}")
+    append_receipt_background(
+        int(group_id),
+        int(datetime.now().timestamp()),
+        int(origin_turn_ts),
+        "\n".join(parts),
     )
 
 
@@ -662,6 +750,134 @@ class QQGroupAgent:
         finally:
             _unregister_invocation(group_id, task)
 
+    def _get_image_completed_agent(self, prompt_var_name: str, *, vision: bool):
+        """生图回执 agent：成功时用视觉模型看生成图；工具同插话，并允许补发图片。"""
+        key = (
+            prompt_var_name,
+            "image_completed_vision" if vision else "image_completed",
+        )
+        agent = self._agent_cache.get(key)
+        if agent is None:
+            tools = list(interjection_tools_lst)
+            if qq_send_group_msg_image not in tools:
+                tools.append(qq_send_group_msg_image)
+            agent = create_agent(
+                model=self.vision_model if vision else self.model,
+                tools=tools,
+                middleware=[ToolCallLimitMiddleware(run_limit=3)],
+                system_prompt=SystemMessage(
+                    content=[
+                        {
+                            "type": "text",
+                            "text": get_prompt_text(prompt_var_name)
+                            + "\n"
+                            + _IMAGE_COMPLETED_PROMPT,
+                        }
+                    ]
+                ),
+            )
+            self._agent_cache[key] = agent
+        return agent
+
+    async def ainvoke_image_completed(
+        self,
+        *,
+        group_id: int,
+        sender_id: int | None,
+        prompt: str,
+        success: bool,
+        image_urls: list[str] | tuple[str, ...] = (),
+        error: str = "",
+        image_sent: bool = False,
+        websocket=None,
+        origin_turn_ts: int | None = None,
+    ) -> None:
+        """生图成功或失败后的回执调用：把结果（成功时含生成图）交给模型，让其发完成/失败消息。"""
+        if origin_turn_ts is None:
+            origin_turn_ts = latest_turn_timestamp(int(group_id))
+        if origin_turn_ts is None:
+            origin_turn_ts = int(datetime.now().timestamp())
+        mark_receipt_origin(int(group_id), int(origin_turn_ts))
+        urls = [str(u) for u in image_urls if u]
+        content = _build_image_completed_human_content(
+            group_id=group_id,
+            sender_id=sender_id,
+            prompt=prompt,
+            success=success,
+            image_urls=urls,
+            error=error,
+            image_sent=image_sent,
+        )
+        image_inputs = (
+            [(f"刚生成的图片 {idx}", url) for idx, url in enumerate(urls, 1)]
+            if urls
+            else None
+        )
+        prior = history_as_messages(group_id)
+        messages_in = prior + [
+            HumanMessage(content=_build_multimodal_human_content(content, image_inputs))
+        ]
+        agent = self._get_image_completed_agent(
+            get_active_prompt_name(group_id),
+            vision=bool(image_inputs),
+        )
+        ws_token = None
+        if websocket is not None:
+            ws_token = current_qq_websocket.set(websocket)
+        # 回执轮次不是 @ 流程：先压住工具侧 background 写入，结束后统一记一条
+        in_at_token = _in_at_flow.set(True)
+        _send_msg_state.set([0])
+        task = _register_invocation(group_id)
+        spoken = ""
+        try:
+            async with self._group_lock(group_id):
+                result = await agent.ainvoke({"messages": messages_in})
+                await _log_thinking(
+                    group_id, result, send_forward=self.is_thinking_forward_enabled()
+                )
+            messages_full = result.get("messages", [])
+            suffix = messages_full[len(prior) :]
+            spoken_parts = extract_plain_tool_texts_from_messages(suffix)
+            final = extract_final_assistant_text(suffix).strip()
+            if not spoken_parts and final:
+                await interaction.send_group_msg(
+                    int(group_id), final, websocket=websocket
+                )
+                spoken_parts.append(final)
+            if not spoken_parts:
+                fallback = "图画好了" if success else "这张没画出来"
+                await interaction.send_group_msg(
+                    int(group_id), fallback, websocket=websocket
+                )
+                spoken_parts.append(fallback)
+            spoken = "\n".join(spoken_parts)
+        except Exception as followup_error:  # noqa: BLE001
+            print(f"生图回执模型调用失败 group_id={group_id}: {followup_error}")
+            fallback = "图画好了" if success else "这张没画出来"
+            try:
+                await interaction.send_group_msg(
+                    int(group_id), fallback, websocket=websocket
+                )
+                spoken = fallback
+            except Exception as send_error:  # noqa: BLE001
+                print(f"生图回执兜底发送失败 group_id={group_id}: {send_error}")
+            if not error:
+                error = f"{type(followup_error).__name__}: {followup_error}"
+        finally:
+            _unregister_invocation(group_id, task)
+            _in_at_flow.reset(in_at_token)
+            if ws_token is not None:
+                current_qq_websocket.reset(ws_token)
+            _record_image_followup_context(
+                group_id=group_id,
+                prompt=prompt,
+                success=success,
+                image_urls=urls,
+                spoken=spoken,
+                origin_turn_ts=int(origin_turn_ts),
+                error=error,
+            )
+
     def build_messages_for_group_at(
         self,
         *,
@@ -747,6 +963,10 @@ class QQGroupAgent:
         # 并标记 @ 流程使 qq_send_group_msg 跳过 background 记录（turn 已含发送文本）
         current_group_id.set(int(group_id))
         current_sender_id.set(int(sender_id))
+        turn_ts = (
+            int(event_time) if event_time is not None else int(datetime.now().timestamp())
+        )
+        current_turn_timestamp.set(turn_ts)
         _in_at_flow.set(True)
         _send_msg_state.set([0])  # 单次模型调用的发送次数限制从头计数
         _cover_state.set([0])  # 单轮 @ 对话的翻唱次数从头计数
@@ -773,7 +993,7 @@ class QQGroupAgent:
         assistant_combined = build_assistant_combined_for_cache(suffix)
         append_turn(
             group_id,
-            event_time if event_time is not None else int(datetime.now().timestamp()),
+            turn_ts,
             cached_user_content,
             assistant_combined,
         )

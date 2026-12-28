@@ -4,6 +4,7 @@ from pathlib import Path, PurePosixPath
 from contextvars import ContextVar
 from datetime import datetime
 import asyncio
+import base64
 import json
 import os
 import random
@@ -24,7 +25,7 @@ from ..tts.breeze import ZH_AUDIO_TAGS as _BREEZE_ZH_TAGS
 from ..tts.breeze import ensure_lazy_instructions as _breeze_ensure_lazy
 from ..tts.breeze import synthesize_to_mp3 as _breeze_synthesize_to_mp3
 from . import aliyun_image_gen, qq_cover, sonic_music, volces_image_gen
-from .conversation_history import append_background_message
+from .conversation_history import append_background_message, mark_receipt_origin
 
 # 生图平台按 config.IMAGE_GEN_PLATFORM 分发（aliyun / volc），同签名可互换
 _IMAGE_GENERATOR = (
@@ -38,10 +39,14 @@ from ..meme.tools import meme_tools_lst
 tavily_client = AsyncTavilyClient(config.TAVILY_KEY)
 
 # 当前 @ 消息上下文（由 init_llm.ainvoke_group_at 设置）：
-# generate_image 自动取参考图、群号与 @ 目标，无需模型传参
+# generate_image 自动取聊天参考图、群号与 @ 目标；自身形象创作须另传 use_self_image
 current_group_id: ContextVar[int | None] = ContextVar("current_group_id", default=None)
 current_sender_id: ContextVar[int | None] = ContextVar("current_sender_id", default=None)
 current_image_urls: ContextVar[tuple[str, ...]] = ContextVar("current_image_urls", default=())
+# 当前 @ 轮次写入 history 时使用的时间戳，供生图回执绑定到该轮
+current_turn_timestamp: ContextVar[int | None] = ContextVar(
+    "current_turn_timestamp", default=None
+)
 # 是否处于被 @ 回复流程：@ 轮次的 tool 发送文本已并入 turn 上下文，不再重复写 background
 _in_at_flow: ContextVar[bool] = ContextVar("in_at_flow", default=False)
 
@@ -564,9 +569,17 @@ def _bump_image_gen_count() -> int:
     return state[0]
 
 
+_MAX_IMAGE_REFS = 3
+_DS_SELF_IMAGE_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "Ds.png"
+_ds_self_image_data_url_cache: str | None = None
+
 _IMAGE_TOOL_COMMON = """生图工具，仅支持群聊被 @ 场景。
-当前 @ 消息及其引用消息里的图片（最多 3 张）自动作为参考图传入，无需传参；
-仅需 prompt 描述要生成的图片（涉及参考图时用 "Image 1 / Image 2" 指代）。
+当前 @ 消息及其引用消息里的图片自动作为参考图传入，无需为这些聊天图传参；
+prompt 里用 "Image 1 / Image 2" 按传入顺序指代参考图。
+涉及你自己（DeepSeek / 鲸鱼娘）的形象创作时，必须额外传入 use_self_image=true；
+此时系统会把 data/Ds.png 作为形象参考图追加为最后一张 Image N。
+若聊天参考图已有 3 张，会保留前 2 张，自身形象固定为 Image 3。
+不涉及自身形象时不要传该参数，或传 false。
 单轮 @ 对话强制只能调用一次：动图、多帧、多张参考图都只生成一次，禁止按帧或按图分别调用。
 """
 
@@ -577,16 +590,55 @@ prompt 可直接描述想要的画面比例（如 "竖版 3:4"）；涉及时效
 需要查证的信息时，需在 prompt 中特别要求，平台会自动联网搜索辅助生图。
 
     Args:
-        prompt: 生图内容描述，可包含画面细节与比例。"""
+        prompt: 生图内容描述，可包含画面细节与比例。
+        use_self_image: 涉及自身形象创作时必须为 true，系统会附上 data/Ds.png。"""
 else:
     _GENERATE_IMAGE_DOC = f"""使用阿里云 qwen-mt-image-2.0 生图。
 {_IMAGE_TOOL_COMMON}
 
     Args:
-        prompt: 生图内容描述，例如在有多张参考图时传入 "让 Image 1 的人物穿上 Image 2 的黑裙,"。"""
+        prompt: 生图内容描述，例如在有多张参考图时传入 "让 Image 1 的人物穿上 Image 2 的黑裙,"。
+        use_self_image: 涉及自身形象创作时必须为 true，系统会附上 data/Ds.png。"""
 
 
-async def _generate_image(prompt: str) -> str:
+def _ds_self_image_data_url() -> str:
+    """把本地形象参考图编码为 data URL，供生图平台作为参考图输入。"""
+    global _ds_self_image_data_url_cache
+    if _ds_self_image_data_url_cache is None:
+        if not _DS_SELF_IMAGE_PATH.is_file():
+            raise FileNotFoundError(f"形象参考图不存在: {_DS_SELF_IMAGE_PATH}")
+        raw = _DS_SELF_IMAGE_PATH.read_bytes()
+        _ds_self_image_data_url_cache = (
+            "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+        )
+    return _ds_self_image_data_url_cache
+
+
+def _build_image_references(
+    chat_urls: tuple[str, ...], use_self_image: bool
+) -> tuple[str, ...]:
+    """组装生图参考图：聊天图在前；自身形象创作时把 Ds.png 追加为最后一张。"""
+    refs = [url for url in chat_urls if url]
+    if use_self_image:
+        refs = refs[: _MAX_IMAGE_REFS - 1]
+        refs.append(_ds_self_image_data_url())
+    else:
+        refs = refs[:_MAX_IMAGE_REFS]
+    return tuple(refs)
+
+
+def _reference_log_labels(reference_urls: tuple[str, ...] | list[str]) -> list[str]:
+    """日志里用本地路径代替 data URL，避免把整张参考图写进日志。"""
+    labels: list[str] = []
+    for url in reference_urls:
+        if isinstance(url, str) and url.startswith("data:image"):
+            labels.append("data/Ds.png")
+        else:
+            labels.append(url)
+    return labels
+
+
+async def _generate_image(prompt: str, use_self_image: bool = False) -> str:
     if _bump_image_gen_count() > _IMAGE_GEN_MAX_PER_TURN:
         return (
             "Failed: 单轮 @ 对话最多只能生图一次，本轮已调用过本工具。"
@@ -600,13 +652,33 @@ async def _generate_image(prompt: str) -> str:
     if group_id is None or websocket is None:
         return "Failed: 生图仅支持在被 @ 的群聊回复中使用。"
     sender_id = current_sender_id.get()
-    reference_urls = current_image_urls.get()
+    try:
+        reference_urls = _build_image_references(
+            current_image_urls.get(), bool(use_self_image)
+        )
+    except FileNotFoundError as error:
+        return f"Failed: {error}"
+    origin_turn_ts = current_turn_timestamp.get()
+    if origin_turn_ts is None:
+        origin_turn_ts = int(time.time())
+    mark_receipt_origin(int(group_id), int(origin_turn_ts))
     asyncio.create_task(
-        _run_image_generation(group_id, sender_id, prompt, reference_urls, websocket)
+        _run_image_generation(
+            group_id,
+            sender_id,
+            prompt,
+            reference_urls,
+            websocket,
+            origin_turn_ts=int(origin_turn_ts),
+        )
     )
+    self_hint = ""
+    if use_self_image:
+        self_hint = f"已附上自身形象参考图，对应 Image {len(reference_urls)}。"
     return (
-        "生图任务已提交，正在后台生成（尚未完成）。请告知用户图片生成中，"
-        "完成后会@用户发过去。"
+        "生图任务已提交，正在后台生成（尚未完成）。请告知用户图片生成中；"
+        f"{self_hint}"
+        "完成后系统会把生成图和回执交给你，由你再发完成或失败消息。"
     )
 
 
@@ -623,37 +695,108 @@ def _log_image_task_result(result: str, args: dict) -> None:
             print(f"记录工具调用日志出错: {e}")
 
 
+async def _notify_image_generation_result(
+    *,
+    group_id: int,
+    sender_id: int | None,
+    prompt: str,
+    success: bool,
+    image_urls: list[str],
+    error: str,
+    image_sent: bool,
+    websocket,
+    origin_turn_ts: int,
+) -> None:
+    """生图结束（成功或失败）后把回执交给模型，由模型发完成/失败消息。"""
+    try:
+        from .init_llm import default_group_agent
+
+        await default_group_agent.ainvoke_image_completed(
+            group_id=group_id,
+            sender_id=sender_id,
+            prompt=prompt,
+            success=success,
+            image_urls=image_urls,
+            error=error,
+            image_sent=image_sent,
+            websocket=websocket,
+            origin_turn_ts=origin_turn_ts,
+        )
+    except Exception as followup_error:  # noqa: BLE001
+        print(f"生图回执处理失败 group_id={group_id}: {followup_error}")
+
+
 async def _run_image_generation(
     group_id: int,
     sender_id: int | None,
     prompt: str,
     reference_urls: tuple[str, ...],
     websocket,
+    origin_turn_ts: int,
 ) -> None:
-    prompt_preview = {"prompt": prompt, "reference_urls": list(reference_urls)}
+    prompt_preview = {
+        "prompt": prompt,
+        "reference_urls": _reference_log_labels(reference_urls),
+    }
+    urls: list[str] = []
+    error_text = ""
+    image_sent = False
     try:
         urls = await _IMAGE_GENERATOR(prompt, reference_urls)
-    except Exception as error:  # 生图报错只记日志，不打扰群聊
+    except Exception as error:  # 生图失败：记日志后把失败回执交给模型
+        error_text = f"{type(error).__name__}: {error}"
         print(f"生图任务失败 group_id={group_id} prompt={prompt!r}: {error}")
-        _log_image_task_result(
-            f"<生图失败: {type(error).__name__}: {error}>", prompt_preview
+        _log_image_task_result(f"<生图失败: {error_text}>", prompt_preview)
+        await _notify_image_generation_result(
+            group_id=group_id,
+            sender_id=sender_id,
+            prompt=prompt,
+            success=False,
+            image_urls=[],
+            error=error_text,
+            image_sent=False,
+            websocket=websocket,
+            origin_turn_ts=origin_turn_ts,
         )
         return
     try:
         await interaction.send_group_msg_image(
             group_id, "pic.png", urls, websocket=websocket, at_user=sender_id
         )
+        image_sent = True
     except Exception as error:
+        error_text = f"{type(error).__name__}: {error}"
         print(f"生图结果发送失败 group_id={group_id}: {error}")
         _log_image_task_result(
-            f"<发送失败（已生成 {len(urls)} 张: {list(urls)}）: "
-            f"{type(error).__name__}: {error}>",
+            f"<发送失败（已生成 {len(urls)} 张: {list(urls)}）: {error_text}>",
             prompt_preview,
+        )
+        await _notify_image_generation_result(
+            group_id=group_id,
+            sender_id=sender_id,
+            prompt=prompt,
+            success=False,
+            image_urls=list(urls),
+            error=f"图片已生成但发送失败: {error_text}",
+            image_sent=False,
+            websocket=websocket,
+            origin_turn_ts=origin_turn_ts,
         )
         return
     _log_image_task_result(
         f"后台生成完成并已发送 {len(urls)} 张图（@{sender_id}）: {list(urls)}",
         prompt_preview,
+    )
+    await _notify_image_generation_result(
+        group_id=group_id,
+        sender_id=sender_id,
+        prompt=prompt,
+        success=True,
+        image_urls=list(urls),
+        error="",
+        image_sent=image_sent,
+        websocket=websocket,
+        origin_turn_ts=origin_turn_ts,
     )
 
 
