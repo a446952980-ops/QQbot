@@ -550,9 +550,24 @@ async def qq_send_qzone_msg(content: str, images: list[str] | None = None) -> st
     return "OK"
 
 
+# 单轮生图次数：同 _send_msg_state，持共享可变列表，工具内原地累加
+_image_gen_state: ContextVar[list | None] = ContextVar("image_gen_state", default=None)
+_IMAGE_GEN_MAX_PER_TURN = 1
+
+
+def _bump_image_gen_count() -> int:
+    state = _image_gen_state.get()
+    if state is None:
+        state = [0]
+        _image_gen_state.set(state)
+    state[0] += 1
+    return state[0]
+
+
 _IMAGE_TOOL_COMMON = """生图工具，仅支持群聊被 @ 场景。
 当前 @ 消息及其引用消息里的图片（最多 3 张）自动作为参考图传入，无需传参；
 仅需 prompt 描述要生成的图片（涉及参考图时用 "Image 1 / Image 2" 指代）。
+单轮 @ 对话强制只能调用一次：动图、多帧、多张参考图都只生成一次，禁止按帧或按图分别调用。
 """
 
 if config.IMAGE_GEN_PLATFORM == "volc":
@@ -572,6 +587,11 @@ else:
 
 
 async def _generate_image(prompt: str) -> str:
+    if _bump_image_gen_count() > _IMAGE_GEN_MAX_PER_TURN:
+        return (
+            "Failed: 单轮 @ 对话最多只能生图一次，本轮已调用过本工具。"
+            "不要再调用，直接结束本轮回复。"
+        )
     prompt = (prompt or "").strip()
     if not prompt:
         return "Failed: 未提供生图 prompt。"
@@ -1125,7 +1145,7 @@ tools_lst = [
     search_images,
     analyze_images,
     analyze_videos,
-    # generate_image,
+    generate_image,
     generate_music,
     # cover_qq_music,
     *meme_tools_lst,

@@ -27,6 +27,7 @@ from .group_prompt import get_active_prompt_name, get_prompt_text
 from .tools import (
     _cover_state,
     _fresh_call_state,
+    _image_gen_state,
     _in_at_flow,
     _send_msg_state,
     current_group_id,
@@ -749,6 +750,7 @@ class QQGroupAgent:
         _in_at_flow.set(True)
         _send_msg_state.set([0])  # 单次模型调用的发送次数限制从头计数
         _cover_state.set([0])  # 单轮 @ 对话的翻唱次数从头计数
+        _image_gen_state.set([0])  # 单轮 @ 对话的生图次数从头计数
         current_music_cards.set(music_cards)  # 供 cover_qq_music 自动取卡片歌曲
         current_image_urls.set(
             tuple(url for _, url in image_inputs) if image_inputs else ()
