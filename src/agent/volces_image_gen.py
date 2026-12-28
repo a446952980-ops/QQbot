@@ -9,7 +9,7 @@ import httpx
 
 import config
 
-_ARK_ENDPOINT = "https://ark.cn-beijing.volces.com/api/v3/images/generations"
+_ARK_ENDPOINT = "https://ark.cn-beijing.volces.com/api/plan/v3/images/generations"
 
 
 async def generate_images(prompt: str, reference_urls=()) -> list[str]:
