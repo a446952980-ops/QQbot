@@ -20,7 +20,6 @@ async def generate_images(prompt: str, reference_urls=()) -> list[str]:
         "model": config.VOLCES_IMAGE_MODEL,
         "prompt": prompt,
         "size": "2K",
-        "tools": [{"type": "web_search"}],
         "output_format": "png",
         "watermark": False,
     }
