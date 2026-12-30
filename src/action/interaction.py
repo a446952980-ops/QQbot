@@ -352,7 +352,7 @@ async def send_group_msg_record(
             }
         ),
     )
-    print(f"在 {group_id} 发送了语音 {file}")
+    print(f"在 {group_id} 发送了语音")
 
 
 async def send_group_msg_image(

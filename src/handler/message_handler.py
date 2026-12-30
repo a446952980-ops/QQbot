@@ -202,7 +202,7 @@ async def _format_message_content(
             else:
                 parts.append("[视频]")
         elif segment_type == "json":
-            # QQ 音乐分享卡片：解析出 songmid 写入文本，供 cover_qq_music 直接取用
+            # QQ 音乐分享卡片：把歌名和原唱写入文本，供按歌名选歌
             card = qq_cover.parse_music_card(data.get("data"))
             if card:
                 if music_collector is not None:
@@ -242,7 +242,7 @@ def _extract_image_urls(message: object, source: str) -> list[tuple[str, str]]:
 
 
 def _collect_music_cards(message: object) -> list[dict]:
-    """从消息段中收集 QQ 音乐卡片（供 cover_qq_music 自动取歌曲）。"""
+    """从消息段中收集 QQ 音乐卡片，供 cover_music 匹配原唱。"""
     if not isinstance(message, list):
         return []
     cards: list[dict] = []

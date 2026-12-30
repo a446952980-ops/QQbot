@@ -95,6 +95,9 @@ MUSIC_API_BASE_URL = (
     os.getenv("MUSIC_API_BASE_URL") or "https://api.musicapi.ai"
 ).strip().rstrip("/")
 
+# 深度音频开放平台：高清点歌台、改词翻唱 v2、RVC 共用企业 Token
+DEEPVOICEFIX_TOKEN = (os.getenv("DEEPVOICEFIX_TOKEN") or "").strip()
+
 # ---- Arpeggi AI 翻唱（声线转换 + 音轨分离）----
 ARPEGGI_API_KEY = (os.getenv("ARPEGGI_API_KEY") or "").strip()
 ARPEGGI_VOICE_MODEL_ID = (os.getenv("ARPEGGI_VOICE_MODEL_ID") or "").strip()

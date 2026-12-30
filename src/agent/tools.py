@@ -8,8 +8,6 @@ import base64
 import json
 import os
 import random
-import re
-import shutil
 import time
 
 from langchain.tools import tool
@@ -24,7 +22,7 @@ from ..tts.client import synthesize_to_mp3 as _tts_synthesize_to_mp3
 from ..tts.breeze import ZH_AUDIO_TAGS as _BREEZE_ZH_TAGS
 from ..tts.breeze import ensure_lazy_instructions as _breeze_ensure_lazy
 from ..tts.breeze import synthesize_to_mp3 as _breeze_synthesize_to_mp3
-from . import aliyun_image_gen, qq_cover, sonic_music, volces_image_gen
+from . import aliyun_image_gen, deepvoicefix, sonic_music, volces_image_gen
 from .conversation_history import append_background_message, mark_receipt_origin
 
 # 生图平台按 config.IMAGE_GEN_PLATFORM 分发（aliyun / volc），同签名可互换
@@ -345,6 +343,7 @@ async def search(
 ) -> dict:
     """
     Search the web using Tavily and return relevant results with content snippets.
+    查歌、歌词和歌曲链接只用 search_music / get_music_lyrics，不用网页搜索。
     Use for real-time information, current events, or questions needing up-to-date
     web sources. Prefer `crawl_website` when deep multi-page exploration is needed;
     use `search_images` when looking for pictures instead of text.
@@ -809,7 +808,7 @@ _MUSIC_LIMITS: dict[int, int] = {}
 
 
 def is_music_enabled(group_id: int) -> bool:
-    """该群是否已开启音乐生成工具（@ 流程动态注册 generate_music 的依据）。
+    """该群是否已开启原创与翻唱工具（免费查歌和查词不受限）。
 
     限次额度用尽后仍返回 True：工具保持注册，由调用方返回「已达上限」提示。
     """
@@ -853,7 +852,7 @@ def _consume_music_quota(group_id: int) -> int | None:
     return remaining
 
 
-_MUSIC_TOOL_DOC = """用虚拟歌手音色（persona_music）AI 生成一首歌，仅支持群聊被 @ 场景。
+_MUSIC_TOOL_DOC = """用虚拟歌手音色（persona_music）创作全新原创歌曲，仅支持群聊被 @ 场景。
 
 这是严格的自定义歌词模式：歌词会逐字唱出来，写的段落多少直接决定曲长。
 中/英/俄/日等多语言歌词都支持（也可混排，但一段内尽量统一语言）。
@@ -869,9 +868,6 @@ _MUSIC_TOOL_DOC = """用虚拟歌手音色（persona_music）AI 生成一首歌�
 - 结构标签建议保持英文（即使歌词是中文），辨识更稳；中文歌词用逗号/句号断气口，别整段不加标点。
 - tags 用 4~8 个简洁描述词（风格/情绪/乐器/人声），如 "dream pop, ethereal female vocal,
   breathy, shimmering synth, 84 bpm"；title 短（≤80 字符）。不要用 emoji 或 markdown。
-
-若用户点名要唱某一首**具体的已有歌曲**（给出明确歌名/原唱），**必须先调用 search 工具联网检索该曲
-的真实歌词**作为依据，绝不能凭空编造歌词；纯原创/指定主题创作则直接写。
 
 提交后音乐在后台生成（约两分钟），你不必生硬地说「已提交」，而应按人设自然、简短地回应用户
 （比如俏皮一句「这就去开嗓 / 歌我包了」），让用户知道你已经接下了。成功后会由系统自动把封面图和
@@ -895,7 +891,7 @@ async def generate_music(
     title: str,
     lyrics: str,
     tags: str,
-    mv: str = "sonic-v6-1",
+    mv: str = "sonic-v6",
     negative_tags: str | None = None,
     style_weight: float | None = None,
     weirdness_constraint: float | None = None,
@@ -1067,7 +1063,40 @@ async def _run_music_generation(
         print(f"音乐完成收尾模型调用失败 group_id={group_id}: {error}")
 
 
-# ---- QQ 音乐 AI 翻唱（单轮 @ 对话最多调用一次） ----
+# ---- 深度音频：查歌、查词取链接、翻唱 ----
+@tool
+async def search_music(keyword: str) -> str:
+    """查歌：按歌名、歌手或两者组合搜索高清点歌台。返回候选歌名、歌手、专辑和时长。
+    不要用网页搜索查歌。选定后用 get_music_lyrics 查歌词和音源链接。仅查询，不会翻唱。"""
+    try:
+        async with deepvoicefix.client() as api:
+            songs = await deepvoicefix.search(api, keyword)
+    except deepvoicefix.MusicError as error:
+        return f"Failed: {error}"
+    if not songs:
+        return "未找到歌曲，请换个歌名或歌手。"
+    return json.dumps(
+        [{k: s.get(k) for k in ("name", "singer", "albumName", "interval")} for s in songs[:15]],
+        ensure_ascii=False,
+    )
+
+
+@tool
+async def get_music_lyrics(title: str, singer: str = "", album: str = "") -> str:
+    """查词及链接：按确定歌名 title、可选歌手 singer 和专辑 album 查原唱歌词及临时音源链接。
+    名称不确定先用 search_music。缺词时不要编造或联网补查。只在用户索要链接时转发链接。"""
+    try:
+        async with deepvoicefix.client() as api:
+            song = await deepvoicefix.select(api, title, singer, album)
+            url, lyrics = await deepvoicefix.resolve(api, song, need_lyrics=True)
+    except deepvoicefix.MusicError as error:
+        return f"Failed: {error}"
+    return (
+        f"《{song['name']}》 — {song.get('singer') or '未知'}\n"
+        f"临时音源链接：{url}\n原唱歌词：\n{lyrics or '暂无歌词'}"
+    )
+
+
 # 当前轮涉及的 QQ 音乐卡片（由 init_llm.ainvoke_group_at 从消息/引用中收集后设置）
 current_music_cards: ContextVar[tuple[dict, ...]] = ContextVar(
     "current_music_cards", default=()
@@ -1075,7 +1104,7 @@ current_music_cards: ContextVar[tuple[dict, ...]] = ContextVar(
 # 单轮翻唱次数：同 _send_msg_state，持共享可变列表，工具内原地累加
 _cover_state: ContextVar[list | None] = ContextVar("cover_state", default=None)
 _COVER_MAX_PER_TURN = 1
-_COVER_ROOT = Path("data/cover")
+_cover_tasks: dict[tuple, asyncio.Task] = {}
 
 
 def _bump_cover_count() -> int:
@@ -1087,120 +1116,70 @@ def _bump_cover_count() -> int:
     return state[0]
 
 
-_COVER_TOOL_DOC = """把 QQ 音乐卡片里分享的那首歌做成 AI 翻唱（换成本群虚拟歌手音色，同时保留原曲伴奏）。
-
-触发时机：用户 @ 你时附带了 QQ 音乐分享卡片，或引用的消息是一条 QQ 音乐分享卡片，
-并且表达了「翻唱 / 你唱一下 / 换你的声音唱」这类意思时调用。没有 QQ 音乐卡片时不要调用。
-通常不需要传参：系统会自动取本轮消息或引用消息里的歌曲（songmid）。
-
-Args:
-    songmid: 可选，QQ 音乐歌曲 mid（如 "002oC6Mw1jFG40"）。留空则自动取本轮上下文中的卡片。
-"""
-
-
-@tool(description=_COVER_TOOL_DOC)
-async def cover_qq_music(songmid: str = "") -> str:
-    if _bump_cover_count() > _COVER_MAX_PER_TURN:
-        return (
-            "Failed: 单轮 @ 对话最多只能翻唱一次，本轮已调用过本工具。"
-            "不要再调用，直接结束本轮回复。"
-        )
-
-    cards = current_music_cards.get()
-    raw = (songmid or "").strip()
-    mid: str | None = None
-    if raw:
-        mid = qq_cover.extract_songmid(raw)
-        if not mid and re.fullmatch(r"[0-9A-Za-z]{6,24}", raw):
-            mid = raw
-    card: dict | None = None
-    if not mid and cards:
-        card = cards[0]
-        mid = card.get("songmid")
-    if not mid:
-        return "Failed: 没有找到 QQ 音乐卡片（songmid），无法翻唱。"
-    if card is None:
-        card = next((c for c in cards if c.get("songmid") == mid), None)
-
+@tool
+async def cover_music(
+    title: str, singer: str = "", album: str = "", modified_lyrics: str | None = None
+) -> str:
+    """仅在群友明确要求唱已有歌曲时调用，一轮一次，后台完成后自动发群语音。
+    title 必须是确定歌名，可从音乐卡片取；singer 为原唱，album 为专辑。版本不明先用 search_music 核对。
+    原曲翻唱直接传歌名，不要传歌词。仅在明确要求改词翻唱时传 modified_lyrics（完整新歌词，
+    换行分段，最多 8000 字）；按主题改词先用 get_music_lyrics 查原词，照原曲语言和句式改写。
+    不支持原创、作曲、编曲、译配或纯伴奏填词。不要传 URL，不要改用 generate_music。"""
     group_id = current_group_id.get()
     websocket = current_qq_websocket.get()
     if group_id is None or websocket is None:
         return "Failed: 音乐翻唱仅支持在被 @ 的群聊回复中使用。"
-    if not config.ARPEGGI_API_KEY:
-        return "Failed: 翻唱未配置：需要环境变量 ARPEGGI_API_KEY。"
-    if not config.ARPEGGI_VOICE_MODEL_ID:
-        return "Failed: 翻唱未配置：需要环境变量 ARPEGGI_VOICE_MODEL_ID。"
-
-    title = str((card or {}).get("title") or "")
-    singer = str((card or {}).get("singer") or "")
-    workdir = _COVER_ROOT / f"{group_id}_{int(time.time())}_{mid}"
-    asyncio.create_task(
-        _run_cover(
-            group_id=group_id,
-            songmid=str(mid),
-            title=title,
-            singer=singer,
-            workdir=workdir,
-            websocket=websocket,
-        )
-    )
-    return (
-        "翻唱任务已在后台启动（约 2~4 分钟）：会自动下载原曲、做声线转换与伴奏分离并合并，"
-        "完成后把翻唱语音发到本群；临时音频会在任务结束后删除。"
-        "现在请以你的人设口吻自然、简短地回应一句（如「这首我来唱」），不要复述流程。"
-    )
-
-
-def _log_cover_task_result(result: str, args: dict) -> None:
-    """翻唱后台任务的各阶段结果写入 tool_calls.log（受 tool 日志开关控制）。"""
-    if _tool_log_enabled:
-        try:
-            _log_tool_call("cover_qq_music[后台任务]", args, result)
-        except Exception as e:
-            print(f"记录工具调用日志出错: {e}")
-
-
-async def _run_cover(
-    *,
-    group_id: int,
-    songmid: str,
-    title: str,
-    singer: str,
-    workdir: Path,
-    websocket,
-) -> None:
-    task_args = {"songmid": songmid, "title": title, "singer": singer}
-    label = title or songmid
-
-    def _log(message: str) -> None:
-        _log_cover_task_result(message, task_args)
-
-    _log(f"开始翻唱：《{label}》 songmid={songmid} 工作目录={workdir.name}")
+    if not is_music_enabled(group_id):
+        return "Failed: 本群音乐生成未开启（管理员可用 /music_on 开启）。"
+    if is_music_quota_exhausted(group_id):
+        return "Failed: 本群音乐生成次数已用完，不要再承诺翻唱。"
+    modified = (modified_lyrics or "").strip()
+    if modified_lyrics is not None and not 1 <= len(modified) <= 8000:
+        return "Failed: 改词需要 1～8000 字的完整新歌词，原曲翻唱请省略该参数。"
+    if not singer:
+        cards = [c for c in current_music_cards.get() if c.get("title") == title.strip()]
+        if len(cards) == 1:
+            singer = cards[0].get("singer") or ""
     try:
-        url = await qq_cover.get_qq_music_url(songmid, log=_log)
-        suffix = Path(urlparse(url).path).suffix or ".mp3"
-        workdir.mkdir(parents=True, exist_ok=True)
-        source = await qq_cover.download_audio(url, workdir / f"source{suffix}", log=_log)
-        merged = await qq_cover.run_cover(source, workdir, log=_log)
-        await interaction.send_group_msg_record(
-            group_id, str(merged), websocket=websocket
-        )
-        _log("翻唱语音已发送到群")
-    except Exception as error:  # noqa: BLE001
-        print(f"翻唱失败 group_id={group_id} songmid={songmid}: {error}")
-        _log(f"<失败: {type(error).__name__}: {error}>")
-        try:
-            await interaction.send_group_msg(
-                group_id, f"《{label}》翻唱失败：{error}", websocket=websocket
-            )
-        except Exception as send_error:  # noqa: BLE001
-            print(f"翻唱失败提示发送失败 group_id={group_id}: {send_error}")
+        async with deepvoicefix.client() as api:
+            song = await deepvoicefix.select(api, title, singer, album)
+    except deepvoicefix.MusicError as error:
+        return f"Failed: {error}"
+    key = (group_id, song["name"], song.get("singer"), song.get("albumName"), modified)
+    if key in _cover_tasks:
+        return "同一首翻唱正在处理中，勿重复提交。"
+    if _bump_cover_count() > _COVER_MAX_PER_TURN:
+        return "Failed: 单轮 @ 对话最多只能翻唱一次。"
+    task = asyncio.create_task(_run_cover(group_id, song, modified, websocket))
+    _cover_tasks[key] = task
+    task.add_done_callback(lambda _: _cover_tasks.pop(key, None))
+    return f"《{song['name']}》翻唱已在后台启动，完成后自动发送群语音。请简短回应，不要复述歌词。"
+
+
+async def _run_cover(group_id: int, song: dict, modified: str, websocket) -> None:
+    try:
+        async with deepvoicefix.client() as api:
+            url, original = await deepvoicefix.resolve(api, song, need_lyrics=bool(modified))
+            # 解析可能耗时数分钟；在首次付费提交前重新检查并原子扣一次群额度。
+            if not is_music_enabled(group_id) or is_music_quota_exhausted(group_id):
+                raise deepvoicefix.MusicError("本群音乐已关闭或次数已用完，未提交订单。")
+            _consume_music_quota(group_id)
+            result = await deepvoicefix.cover(api, song, url, original, modified)
+    except deepvoicefix.MusicError as error:
+        message = f"翻唱未完成：{error}"
+    except Exception as error:  # noqa: BLE001 - 后台任务必须通知群聊，避免暴露原始响应
+        print(f"翻唱异常 group_id={group_id}: {type(error).__name__}")
+        message = "翻唱异常，请联系管理员核对订单。"
     else:
-        _log("翻唱流程结束（已发送）")
-    finally:
-        # 翻唱任务全部结束后删除临时下载的原曲与中间文件
-        shutil.rmtree(workdir, ignore_errors=True)
-        _log(f"已清理临时目录 {workdir.name}")
+        try:
+            await interaction.send_group_msg_record(group_id, result, websocket=websocket)
+            return
+        except Exception:  # noqa: BLE001 - 已完成计费，发送失败不能重新下单
+            message = "翻唱已完成，但语音发送失败，请勿重复下单。"
+    try:
+        await interaction.send_group_msg(group_id, f"《{song['name']}》{message}", websocket=websocket)
+    except Exception as error:  # noqa: BLE001 - 群聊通知失败仅记录异常类型
+        print(f"翻唱提示发送失败 group_id={group_id}: {type(error).__name__}")
 
 
 async def _serper_post(endpoint: str, payload: dict) -> dict:
@@ -1290,7 +1269,9 @@ tools_lst = [
     analyze_videos,
     generate_image,
     generate_music,
-    # cover_qq_music,
+    search_music,
+    get_music_lyrics,
+    cover_music,
     *meme_tools_lst,
 ]
 
@@ -1388,6 +1369,10 @@ def _sanitize_log_text(text: str) -> str:
 
 
 def _log_tool_call(tool_name: str, args: dict, result: object) -> None:
+    if tool_name in {"get_music_lyrics", "cover_music"}:
+        args = {k: v for k, v in args.items() if k in {"title", "singer", "album"}}
+        result = "失败" if str(result).startswith(("Failed:", "<")) else "已返回（内容省略）"
+
     def _fmt(value: object) -> str:
         try:
             return json.dumps(value, ensure_ascii=False)
