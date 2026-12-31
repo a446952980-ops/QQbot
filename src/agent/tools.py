@@ -1150,13 +1150,44 @@ async def cover_music(
         return "同一首翻唱正在处理中，勿重复提交。"
     if _bump_cover_count() > _COVER_MAX_PER_TURN:
         return "Failed: 单轮 @ 对话最多只能翻唱一次。"
-    task = asyncio.create_task(_run_cover(group_id, song, modified, websocket))
+    sender_id = current_sender_id.get()
+    task = asyncio.create_task(
+        _run_cover(group_id, sender_id, song, modified, websocket)
+    )
     _cover_tasks[key] = task
     task.add_done_callback(lambda _: _cover_tasks.pop(key, None))
-    return f"《{song['name']}》翻唱已在后台启动，完成后自动发送群语音。请简短回应，不要复述歌词。"
+    mode = "改词翻唱" if modified else "原曲翻唱"
+    return (
+        f"《{song['name']}》{mode}已在后台启动。"
+        f"歌手：{song.get('singer') or '未知'}；专辑：{song.get('albumName') or '未知'}。"
+        "完成后会自动发送群语音，并由系统再发一条完成消息。"
+        "请简短回应，不要复述歌词。"
+    )
 
 
-async def _run_cover(group_id: int, song: dict, modified: str, websocket) -> None:
+def _log_cover_task_result(result: str, args: dict) -> None:
+    """翻唱后台任务的返回写入 tool_calls.log（受 tool 日志开关控制），内容不省略。"""
+    if _tool_log_enabled:
+        try:
+            _log_tool_call("cover_music[后台任务]", args, result)
+        except Exception as e:
+            print(f"记录工具调用日志出错: {e}")
+
+
+async def _run_cover(
+    group_id: int,
+    sender_id: int | None,
+    song: dict,
+    modified: str,
+    websocket,
+) -> None:
+    task_args = {
+        "title": song.get("name"),
+        "singer": song.get("singer"),
+        "album": song.get("albumName"),
+        "modified": bool(modified),
+        "sender_id": sender_id,
+    }
     try:
         async with deepvoicefix.client() as api:
             url, original = await deepvoicefix.resolve(api, song, need_lyrics=bool(modified))
@@ -1167,15 +1198,41 @@ async def _run_cover(group_id: int, song: dict, modified: str, websocket) -> Non
             result = await deepvoicefix.cover(api, song, url, original, modified)
     except deepvoicefix.MusicError as error:
         message = f"翻唱未完成：{error}"
-    except Exception as error:  # noqa: BLE001 - 后台任务必须通知群聊，避免暴露原始响应
-        print(f"翻唱异常 group_id={group_id}: {type(error).__name__}")
-        message = "翻唱异常，请联系管理员核对订单。"
+        _log_cover_task_result(message, task_args)
+    except Exception as error:  # noqa: BLE001 - 后台任务必须通知群聊
+        print(f"翻唱异常 group_id={group_id}: {type(error).__name__}: {error}")
+        message = f"翻唱异常：{type(error).__name__}: {error}"
+        _log_cover_task_result(message, task_args)
     else:
+        _log_cover_task_result(result, task_args)
         try:
             await interaction.send_group_msg_record(group_id, result, websocket=websocket)
+        except Exception as error:  # noqa: BLE001 - 已完成计费，发送失败不能重新下单
+            message = f"翻唱已完成，但语音发送失败：{error}。请勿重复下单。"
+            _log_cover_task_result(message, task_args)
+        else:
+            followup = {
+                "kind": "cover",
+                "title": song.get("name") or "",
+                "singer": song.get("singer") or "",
+                "modified": bool(modified),
+                "lyrics_preview": modified[:400],
+            }
+            try:
+                from .init_llm import default_group_agent
+
+                await default_group_agent.ainvoke_music_completed(
+                    group_id=group_id, song_info=followup, websocket=websocket
+                )
+            except Exception as error:  # noqa: BLE001
+                print(f"翻唱完成收尾模型调用失败 group_id={group_id}: {error}")
+                try:
+                    await interaction.send_group_msg(
+                        group_id, "唱完了", websocket=websocket
+                    )
+                except Exception as send_error:  # noqa: BLE001
+                    print(f"翻唱完成提示发送失败 group_id={group_id}: {send_error}")
             return
-        except Exception:  # noqa: BLE001 - 已完成计费，发送失败不能重新下单
-            message = "翻唱已完成，但语音发送失败，请勿重复下单。"
     try:
         await interaction.send_group_msg(group_id, f"《{song['name']}》{message}", websocket=websocket)
     except Exception as error:  # noqa: BLE001 - 群聊通知失败仅记录异常类型
@@ -1369,7 +1426,7 @@ def _sanitize_log_text(text: str) -> str:
 
 
 def _log_tool_call(tool_name: str, args: dict, result: object) -> None:
-    if tool_name in {"get_music_lyrics", "cover_music"}:
+    if tool_name == "get_music_lyrics":
         args = {k: v for k, v in args.items() if k in {"title", "singer", "album"}}
         result = "失败" if str(result).startswith(("Failed:", "<")) else "已返回（内容省略）"
 

@@ -116,16 +116,30 @@ _VOICE_TURN_HINT = (
 )
 
 _MUSIC_COMPLETED_PROMPT = """
-这是一次「唱完了」的收尾报幕：你刚才在本群用虚拟歌手音色 AI 创作并演唱完了一首歌，
-封面图和音乐语音已经自动发到群里了。现在请以符合人设的口吻，自然、自由地在群里补一句：
+这是一次「唱完了」的收尾报幕：你刚才在本群完成了一次演唱（原创或翻唱），
+音乐语音已经自动发到群里了。现在请以符合人设的口吻，自然、自由地在群里补一句：
 可以是「唱完了」、对刚刚这首歌随口点评一句、或随性接一句感想（不用复述歌词，也别播报参数）。
 用 1 条 qq_send_group_msg 发出即可；情绪合适时顺手带一张 qq_send_group_emotion_face2 表情（一次一张）。
+本轮最终无工具文本不会被发送，必须通过工具把话说出去。
 """
 
 
 def _build_music_completed_human_content(group_id: int, song_info: dict) -> str:
     duration = song_info.get("duration")
     duration_line = f"- 时长约: {duration} 秒\n" if duration else ""
+    if song_info.get("kind") == "cover":
+        mode = "改词翻唱" if song_info.get("modified") else "原曲翻唱"
+        lyrics = song_info.get("lyrics_preview") or ""
+        lyrics_line = f"- 新歌词（节选）: {lyrics}\n" if lyrics else ""
+        return (
+            "唱完了。—— 你刚在本群完成了一次翻唱，翻唱语音已经发出去了。\n"
+            f"- group_id: {group_id}\n"
+            f"- 歌名: {song_info.get('title', '')}\n"
+            f"- 原唱: {song_info.get('singer', '')}\n"
+            f"- 方式: {mode}\n"
+            f"{lyrics_line}"
+            "请以人设口吻自由地在群里说一句「唱完了」或对这首翻唱的感想（1 条消息即可）。"
+        )
     return (
         "唱完了。—— 你刚在本群完成了一次 AI 音乐创作，封面图和音乐语音已经发出去了。\n"
         f"- group_id: {group_id}\n"
@@ -746,10 +760,15 @@ class QQGroupAgent:
             self._agent_cache[key] = agent
         return agent
 
-    async def ainvoke_music_completed(self, *, group_id: int, song_info: dict) -> None:
-        """音乐生成完成后的单次收尾调用：告知模型「唱完了」，让其自由输出一条群消息。"""
+    async def ainvoke_music_completed(
+        self, *, group_id: int, song_info: dict, websocket=None
+    ) -> None:
+        """音乐生成或翻唱完成后的单次收尾调用：告知模型「唱完了」，让其自由输出一条群消息。"""
         content = _build_music_completed_human_content(group_id, song_info)
         agent = self._get_music_completed_agent(get_active_prompt_name(group_id))
+        ws_token = None
+        if websocket is not None:
+            ws_token = current_qq_websocket.set(websocket)
         _send_msg_state.set([0])  # 单次模型调用的发送次数限制从头计数
         task = _register_invocation(group_id)
         try:
@@ -758,8 +777,21 @@ class QQGroupAgent:
                 await _log_thinking(
                     group_id, result, send_forward=self.is_thinking_forward_enabled()
                 )
+            messages = result.get("messages", [])
+            spoken = extract_plain_tool_texts_from_messages(messages)
+            final = extract_final_assistant_text(messages).strip()
+            if not spoken and final:
+                await interaction.send_group_msg(
+                    int(group_id), final, websocket=websocket
+                )
+            elif not spoken:
+                await interaction.send_group_msg(
+                    int(group_id), "唱完了", websocket=websocket
+                )
         finally:
             _unregister_invocation(group_id, task)
+            if ws_token is not None:
+                current_qq_websocket.reset(ws_token)
 
     def _get_image_completed_agent(self, prompt_var_name: str, *, vision: bool):
         """生图回执 agent：成功时用视觉模型看生成图；工具同插话，并允许补发图片。"""
