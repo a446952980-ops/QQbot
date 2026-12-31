@@ -23,7 +23,7 @@ from ..tts.breeze import ZH_AUDIO_TAGS as _BREEZE_ZH_TAGS
 from ..tts.breeze import ensure_lazy_instructions as _breeze_ensure_lazy
 from ..tts.breeze import synthesize_to_mp3 as _breeze_synthesize_to_mp3
 from . import aliyun_image_gen, deepvoicefix, sonic_music, volces_image_gen
-from .conversation_history import append_background_message, mark_receipt_origin
+from .conversation_history import append_background_message, append_receipt_background, mark_receipt_origin
 
 # 生图平台按 config.IMAGE_GEN_PLATFORM 分发（aliyun / volc），同签名可互换
 _IMAGE_GENERATOR = (
@@ -41,7 +41,7 @@ tavily_client = AsyncTavilyClient(config.TAVILY_KEY)
 current_group_id: ContextVar[int | None] = ContextVar("current_group_id", default=None)
 current_sender_id: ContextVar[int | None] = ContextVar("current_sender_id", default=None)
 current_image_urls: ContextVar[tuple[str, ...]] = ContextVar("current_image_urls", default=())
-# 当前 @ 轮次写入 history 时使用的时间戳，供生图回执绑定到该轮
+# 当前 @ 轮次写入 history 时使用的时间戳，供生图和音乐回执绑定到该轮
 current_turn_timestamp: ContextVar[int | None] = ContextVar(
     "current_turn_timestamp", default=None
 )
@@ -950,8 +950,8 @@ async def generate_music(
         "lyrics_preview": lyrics[:400],
     }
     remaining = _consume_music_quota(group_id)
-    asyncio.create_task(
-        _run_music_generation(group_id, sender_id, payload, followup, websocket)
+    _start_music_task(
+        group_id, sender_id, followup, websocket, _run_music_generation, payload
     )
     if remaining == 0:
         # 不提示“已用尽”：提示会让模型直接跳过调用、改用聊天敷衍，
@@ -965,9 +965,69 @@ async def generate_music(
         "音乐生成任务已在后台启动（约两分钟，通常生成 2 条）。"
         "现在请以你的人设口吻自然、简短地回应用户，不要生硬地说「已提交」，"
         "可以俏皮接一句（如「这就去开嗓、歌我包了」），让用户知道你已经接下了；"
-        "完成后封面图和音乐语音会自动发到群里，无需你复述歌词。"
+        "尚未完成，结束后系统会发送音乐任务回执，无需你复述歌词。"
         + quota_note
     )
+
+
+_active_music: dict[asyncio.Task, tuple[int, str]] = {}
+
+
+def music_task_snapshot(group_id: int) -> str:
+    active = [label for gid, label in _active_music.values() if gid == group_id]
+    return "【本轮开始时本群正在处理的音乐任务】" + ("；".join(active) or "无")
+
+
+def _start_music_task(group_id, sender_id, info, websocket, worker, *args):
+    origin = current_turn_timestamp.get()
+    if origin is None:
+        origin = int(time.time())
+    mark_receipt_origin(group_id, origin)
+    mode = "原创"
+    if info.get("kind") == "cover":
+        mode = "改词翻唱" if info["modified"] else "原曲翻唱"
+    label = f"{mode}《{info['title']}》（请求者 {sender_id}）"
+    task = asyncio.create_task(
+        _music_with_receipt(group_id, origin, label, info, websocket, worker, args)
+    )
+    _active_music[task] = (group_id, label)
+    task.add_done_callback(lambda t: _active_music.pop(t, None))
+    return task
+
+
+async def _music_with_receipt(group_id, origin, label, info, websocket, worker, args):
+    """只在音频实际发出后报幕；失败直接通知，不让模型重试付费操作。"""
+    try:
+        failure = await worker(group_id, info, websocket, *args)
+    except Exception as error:
+        print(f"音乐后台异常 group_id={group_id}: {error}")
+        failure = "任务异常，结果未确认，请勿重复提交。"
+    _active_music.pop(asyncio.current_task(), None)
+    if not failure and not info.get("sent"):
+        failure = "未确认语音发送结果，请勿重复提交。"
+    status = failure or f"已完成，已发送语音 {info['sent']}/{info['generated']} 条"
+    receipt = f"【音乐任务回执 — 已结束】{label}：{status}"
+    spoken = ""
+    try:
+        if not failure:
+            try:
+                from .init_llm import default_group_agent
+
+                spoken = await default_group_agent.ainvoke_music_completed(
+                    group_id=group_id, song_info=info, websocket=websocket
+                )
+            except Exception as error:
+                print(f"音乐回执模型调用失败 group_id={group_id}: {error}")
+        if not spoken:
+            text = f"《{info['title']}》{failure or '唱完了'}"
+            await interaction.send_group_msg(group_id, text, websocket=websocket)
+            spoken = text
+    except Exception as error:
+        print(f"音乐回执发送失败 group_id={group_id}: {error}")
+    finally:
+        if spoken:
+            receipt += f"\n自己发送的消息：{spoken}"
+        append_receipt_background(group_id, int(time.time()), origin, receipt)
 
 
 def _log_music_task_result(result: str, args: dict) -> None:
@@ -981,11 +1041,10 @@ def _log_music_task_result(result: str, args: dict) -> None:
 
 async def _run_music_generation(
     group_id: int,
-    sender_id: int | None,
-    payload: dict,
     followup: dict,
     websocket,
-) -> None:
+    payload: dict,
+) -> str | None:
     task_args = {
         "title": payload.get("title"),
         "tags": payload.get("tags"),
@@ -999,7 +1058,7 @@ async def _run_music_generation(
         _log_music_task_result(
             f"<创建失败: {type(error).__name__}: {error}>", task_args
         )
-        return
+        return "音乐任务创建失败，未确认生成。"
     _log_music_task_result(f"已创建任务 task_id={task_id}", task_args)
     try:
         items = await sonic_music.poll_task_until_done(task_id)
@@ -1009,22 +1068,14 @@ async def _run_music_generation(
         _log_music_task_result(
             f"<版权拦截 task_id={task_id}: {error}>", task_args
         )
-        try:
-            await interaction.send_group_msg(
-                group_id,
-                f"{task_args.get('title') or payload.get('title') or ''}版权规避拉豆",
-                websocket=websocket,
-            )
-        except Exception as send_error:  # noqa: BLE001
-            print(f"版权提示发送失败 group_id={group_id}: {send_error}")
-        return
+        return "歌词未通过版权校验，生成失败。"
     except Exception as error:
         print(f"音乐生成失败 group_id={group_id} task_id={task_id}: {error}")
         _log_music_task_result(
             f"<查询/生成失败 task_id={task_id}: {type(error).__name__}: {error}>",
             task_args,
         )
-        return
+        return "未能获取生成结果，请勿重复提交。"
     _log_music_task_result(
         f"查询到任务返回 task_id={task_id}: {json.dumps(items, ensure_ascii=False)}",
         task_args,
@@ -1032,7 +1083,8 @@ async def _run_music_generation(
     songs = [it for it in items if it.get("state") == "succeeded"]
     if not songs:
         print(f"音乐任务无成功结果 group_id={group_id} task_id={task_id}: {items}")
-        return
+        return "音乐生成失败，没有可用结果。"
+    sent = 0
     for song in songs:
         try:
             audio_url = song.get("audio_url")
@@ -1041,6 +1093,7 @@ async def _run_music_generation(
                 await interaction.send_group_msg_record(
                     group_id, str(audio_url), websocket=websocket
                 )
+                sent += 1
         except Exception as error:
             print(f"音乐语音发送失败 group_id={group_id}: {error}")
         try:
@@ -1051,16 +1104,12 @@ async def _run_music_generation(
                 )
         except Exception as error:
             print(f"音乐封面发送失败 group_id={group_id}: {error}")
-    # 收尾：在发起任务的群内单独调用一次模型，告知「唱完了」并自由输出一条消息
+    if not sent:
+        return "音乐已生成，但语音未能发出，请勿重复下单。"
+    followup["sent"] = sent
     followup["generated"] = len(songs)
     # 时长由上游自动决定，取实际生成结果里的时长（可能不存在）
     followup["duration"] = songs[0].get("duration") or ""
-    try:
-        from .init_llm import default_group_agent
-
-        await default_group_agent.ainvoke_music_completed(group_id=group_id, song_info=followup)
-    except Exception as error:  # noqa: BLE001
-        print(f"音乐完成收尾模型调用失败 group_id={group_id}: {error}")
 
 
 # ---- 深度音频：查歌、查词取链接、翻唱 ----
@@ -1147,12 +1196,22 @@ async def cover_music(
         return f"Failed: {error}"
     key = (group_id, song["name"], song.get("singer"), song.get("albumName"), modified)
     if key in _cover_tasks:
-        return "同一首翻唱正在处理中，勿重复提交。"
+        if _cover_tasks[key] in _active_music:
+            return "同一首翻唱正在处理中，勿重复提交。"
+        return "上一首翻唱已结束，正在发送回执，本次未重新提交。"
     if _bump_cover_count() > _COVER_MAX_PER_TURN:
         return "Failed: 单轮 @ 对话最多只能翻唱一次。"
     sender_id = current_sender_id.get()
-    task = asyncio.create_task(
-        _run_cover(group_id, sender_id, song, modified, websocket)
+    followup = {
+        "kind": "cover",
+        "title": song["name"],
+        "singer": song.get("singer") or "",
+        "modified": bool(modified),
+        "lyrics_preview": modified[:400],
+        "sender_id": sender_id,
+    }
+    task = _start_music_task(
+        group_id, sender_id, followup, websocket, _run_cover, song, modified
     )
     _cover_tasks[key] = task
     task.add_done_callback(lambda _: _cover_tasks.pop(key, None))
@@ -1160,7 +1219,7 @@ async def cover_music(
     return (
         f"《{song['name']}》{mode}已在后台启动。"
         f"歌手：{song.get('singer') or '未知'}；专辑：{song.get('albumName') or '未知'}。"
-        "完成后会自动发送群语音，并由系统再发一条完成消息。"
+        "尚未完成，成功后自动发送群语音，结束后系统会发送音乐任务回执。"
         "请简短回应，不要复述歌词。"
     )
 
@@ -1176,17 +1235,17 @@ def _log_cover_task_result(result: str, args: dict) -> None:
 
 async def _run_cover(
     group_id: int,
-    sender_id: int | None,
+    followup: dict,
+    websocket,
     song: dict,
     modified: str,
-    websocket,
-) -> None:
+) -> str | None:
     task_args = {
         "title": song.get("name"),
         "singer": song.get("singer"),
         "album": song.get("albumName"),
         "modified": bool(modified),
-        "sender_id": sender_id,
+        "sender_id": followup["sender_id"],
     }
     try:
         async with deepvoicefix.client() as api:
@@ -1203,40 +1262,18 @@ async def _run_cover(
         print(f"翻唱异常 group_id={group_id}: {type(error).__name__}: {error}")
         message = f"翻唱异常：{type(error).__name__}: {error}"
         _log_cover_task_result(message, task_args)
+        return "翻唱异常，结果未确认，请勿重复提交。"
     else:
         _log_cover_task_result(result, task_args)
         try:
             await interaction.send_group_msg_record(group_id, result, websocket=websocket)
         except Exception as error:  # noqa: BLE001 - 已完成计费，发送失败不能重新下单
-            message = f"翻唱已完成，但语音发送失败：{error}。请勿重复下单。"
-            _log_cover_task_result(message, task_args)
+            _log_cover_task_result(f"翻唱语音发送失败：{error}", task_args)
+            return "翻唱已完成，但语音发送失败。请勿重复下单。"
         else:
-            followup = {
-                "kind": "cover",
-                "title": song.get("name") or "",
-                "singer": song.get("singer") or "",
-                "modified": bool(modified),
-                "lyrics_preview": modified[:400],
-            }
-            try:
-                from .init_llm import default_group_agent
-
-                await default_group_agent.ainvoke_music_completed(
-                    group_id=group_id, song_info=followup, websocket=websocket
-                )
-            except Exception as error:  # noqa: BLE001
-                print(f"翻唱完成收尾模型调用失败 group_id={group_id}: {error}")
-                try:
-                    await interaction.send_group_msg(
-                        group_id, "唱完了", websocket=websocket
-                    )
-                except Exception as send_error:  # noqa: BLE001
-                    print(f"翻唱完成提示发送失败 group_id={group_id}: {send_error}")
+            followup.update(generated=1, sent=1)
             return
-    try:
-        await interaction.send_group_msg(group_id, f"《{song['name']}》{message}", websocket=websocket)
-    except Exception as error:  # noqa: BLE001 - 群聊通知失败仅记录异常类型
-        print(f"翻唱提示发送失败 group_id={group_id}: {type(error).__name__}")
+    return message
 
 
 async def _serper_post(endpoint: str, payload: dict) -> dict:
