@@ -132,11 +132,14 @@ def _build_music_completed_human_content(group_id: int, song_info: dict) -> str:
         mode = "改词翻唱" if song_info.get("modified") else "原曲翻唱"
         lyrics = song_info.get("lyrics_preview") or ""
         lyrics_line = f"- 新歌词（节选）: {lyrics}\n" if lyrics else ""
+        source = song_info.get("source_singer")
+        source_line = f"- 使用的女声翻唱版本: {source}\n" if source else ""
         return (
             "唱完了。—— 你刚在本群完成了一次翻唱，翻唱语音已经发出去了。\n"
             f"- group_id: {group_id}\n"
             f"- 歌名: {song_info.get('title', '')}\n"
             f"- 原唱: {song_info.get('singer', '')}\n"
+            f"{source_line}"
             f"- 方式: {mode}\n"
             f"{lyrics_line}"
             "请以人设口吻自由地在群里说一句「唱完了」或对这首翻唱的感想（1 条消息即可）。"

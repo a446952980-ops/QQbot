@@ -121,6 +121,13 @@ async def search(api: httpx.AsyncClient, keyword: str) -> list[dict]:
 async def select(
     api: httpx.AsyncClient, title: str, singer: str = "", album: str = ""
 ) -> dict:
+    song, _ = await select_with_results(api, title, singer, album)
+    return song
+
+
+async def select_with_results(
+    api: httpx.AsyncClient, title: str, singer: str = "", album: str = ""
+) -> tuple[dict, list[dict]]:
     """保留完整 song 给 resolve，不把有时效的 mediaId 交给模型拼装。"""
     title = title.strip().removeprefix("《").removesuffix("》").strip()
     singer, album = singer.strip(), album.strip()
@@ -140,7 +147,42 @@ async def select(
     if len(singers) > 1:
         options = "、".join(dict.fromkeys(s.get("singer") or "未知" for s in matches))
         raise MusicError(f"同名歌曲有多个歌手（{options[:160]}），请先确认歌手。")
-    return matches[0]
+    return matches[0], songs
+
+
+def _cover_title(name: str) -> str:
+    """只剥离常见版本后缀，不用歌名子串匹配其他作品。"""
+    return re.sub(
+        r"\s*(?:\((?:女声版?|女生版?|翻唱[^()]*|cover[^()]*|live|现场版)\)"
+        r"|[- ]\s*(?:女声版|女生版|翻唱版))$",
+        "",
+        _key(name),
+    ).strip()
+
+
+async def cover_candidates(
+    api: httpx.AsyncClient, song: dict, initial: list[dict]
+) -> list[dict]:
+    """保留首次命中顺序，再按歌名补查被原唱关键词排除的版本。"""
+    title = _cover_title(song["name"])
+    if not title:
+        return []
+    try:
+        extra = await search(api, title)
+    except MusicError:
+        extra = []  # 补查失败不影响首次查询中已经拿到的音源
+    original = _key(song.get("singer") or "")
+    candidates = []
+    seen = set()
+    for item in [*initial, *extra]:
+        singer = _key(item.get("singer") or "")
+        if not singer or singer == original or _cover_title(item["name"]) != title:
+            continue
+        key = (singer, _key(item["name"]), _key(item.get("albumName") or ""))
+        if key not in seen:
+            candidates.append(item)
+            seen.add(key)
+    return candidates
 
 
 def _audio_url(value: object) -> str:
