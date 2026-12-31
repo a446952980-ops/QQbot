@@ -3,6 +3,7 @@
 import asyncio
 import re
 import unicodedata
+from typing import Literal
 from uuid import uuid4
 
 import httpx
@@ -13,6 +14,10 @@ _KARAOKE = "/a/open/karaoke/v2"
 _LYRIC = "/a/open/coverLyric/v2"
 _RVC_CREATE = "https://wechatscan.com/a/open/karaoke/cover"
 _RVC_ORDER = "/a/open/karaoke/order"
+
+SingerGender = Literal["MALE", "FEMALE"]
+# 目标模型固定为女声。男声升整八度，保留与原伴奏的调性关系。
+_RVC_TUNE = {"MALE": 12, "FEMALE": 0}
 
 
 class MusicError(RuntimeError):
@@ -249,8 +254,16 @@ async def _poll(api: httpx.AsyncClient, order_id: str, *, lyric: bool) -> str:
 
 
 async def cover(
-    api: httpx.AsyncClient, song: dict, url: str, original: str, modified: str
+    api: httpx.AsyncClient,
+    song: dict,
+    url: str,
+    original: str,
+    modified: str,
+    *,
+    singer_gender: SingerGender,
 ) -> str:
+    if singer_gender not in _RVC_TUNE:
+        raise MusicError("未确认原唱性别，未提交订单。")
     if modified:
         payload = {
             "sourceType": "karaoke",
@@ -277,7 +290,8 @@ async def cover(
                 "coverMusicUrl": url,
                 "coverMusicName": song["name"],
                 "coverSingerName": song.get("singer") or "",
-                "tune": 0,
+                "coverSingerGender": singer_gender,
+                "tune": _RVC_TUNE[singer_gender],
             },
         )
     except UncertainResponse:

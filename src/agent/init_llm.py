@@ -578,6 +578,8 @@ class QQGroupAgent:
             if music:
                 music_hint += (
                     "明确要求唱已有歌曲（含改词）只用 cover_music，歌名确定即可直接调用。"
+                    "确定该版本原唱性别才同时传 singer 和 singer_gender；不确定就省略性别，"
+                    "由 cover_music 先联网核实，不要猜。"
                     "只查资料不下单。generate_music 仅用于原创歌曲。"
                 )
             else:
