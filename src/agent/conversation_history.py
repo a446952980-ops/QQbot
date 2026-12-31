@@ -9,7 +9,7 @@ from collections import defaultdict, deque
 from datetime import datetime
 from pathlib import Path
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
 MAX_TURNS = 8
 MAX_BACKGROUND_MESSAGES = 10
@@ -447,11 +447,18 @@ def _tool_call_args(tc: object) -> dict:
 
 def extract_plain_tool_texts_from_messages(messages: list[BaseMessage]) -> list[str]:
     """Collect spoken text sent to the group via message tools, in chronological order."""
+    failed = {
+        msg.tool_call_id for msg in messages
+        if isinstance(msg, ToolMessage)
+        and (msg.status == "error" or str(msg.content).startswith("Failed:"))
+    }
     lines: list[str] = []
     for msg in messages:
         if not isinstance(msg, AIMessage):
             continue
         for tc in getattr(msg, "tool_calls", None) or []:
+            if isinstance(tc, dict) and tc.get("id") in failed:
+                continue
             name = _tool_call_name(tc)
             if name not in _PLAIN_POST_TOOLS:
                 continue

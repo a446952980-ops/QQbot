@@ -17,7 +17,7 @@ _RVC_ORDER = "/a/open/karaoke/order"
 
 SingerGender = Literal["MALE", "FEMALE"]
 # 目标模型固定为女声。男声升整八度，保留与原伴奏的调性关系。
-_RVC_TUNE = {"MALE": 12, "FEMALE": 0}
+RVC_TUNE = {"MALE": 12, "FEMALE": 0}
 
 
 class MusicError(RuntimeError):
@@ -304,7 +304,7 @@ async def cover(
     *,
     singer_gender: SingerGender,
 ) -> str:
-    if singer_gender not in _RVC_TUNE:
+    if singer_gender not in RVC_TUNE:
         raise MusicError("未确认原唱性别，未提交订单。")
     if modified:
         payload = {
@@ -333,7 +333,7 @@ async def cover(
                 "coverMusicName": song["name"],
                 "coverSingerName": song.get("singer") or "",
                 "coverSingerGender": singer_gender,
-                "tune": _RVC_TUNE[singer_gender],
+                "tune": RVC_TUNE[singer_gender],
             },
         )
     except UncertainResponse:

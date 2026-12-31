@@ -10,7 +10,7 @@ from typing import Literal
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import ToolCallLimitMiddleware
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_openai import ChatOpenAI
 from langchain.messages import SystemMessage
 
@@ -29,6 +29,8 @@ from .conversation_history import (
 )
 from .group_prompt import get_active_prompt_name, get_prompt_text
 from .tools import (
+    CoverTurn,
+    _COVER_ACK,
     _cover_state,
     _fresh_call_state,
     _image_gen_state,
@@ -581,6 +583,9 @@ class QQGroupAgent:
             if music:
                 music_hint += (
                     "明确要求唱已有歌曲（含改词）只用 cover_music，歌名确定即可直接调用。"
+                    "普通翻唱无需查词。查歌选定后必须继续调用 cover_music，不能用群消息代替。"
+                    "禁止提前或并行发送「开嗓了」等报幕；原唱只用于定位作品，不代表最终音源。"
+                    "翻唱启动后由系统统一确认，立即结束本轮，不要报歌手、版本或另发文字和语音。"
                     "确定该版本原唱性别才同时传 singer 和 singer_gender；不确定就省略性别，"
                     "由 cover_music 先联网核实，不要猜。"
                     "只查资料不下单。generate_music 仅用于原创歌曲。"
@@ -1018,7 +1023,8 @@ class QQGroupAgent:
         current_turn_timestamp.set(turn_ts)
         _in_at_flow.set(True)
         _send_msg_state.set([0])  # 单次模型调用的发送次数限制从头计数
-        _cover_state.set([0])  # 单轮 @ 对话的翻唱次数从头计数
+        cover_turn = CoverTurn()
+        cover_token = _cover_state.set(cover_turn)
         _image_gen_state.set([0])  # 单轮 @ 对话的生图次数从头计数
         current_music_cards.set(music_cards)  # 供 cover_music 补充同名卡片的原唱
         current_image_urls.set(
@@ -1037,10 +1043,23 @@ class QQGroupAgent:
                     group_id, result, send_forward=self.is_thinking_forward_enabled()
                 )
         finally:
+            cover_turn.closed = True  # 后台回执继承了本轮上下文，不再受启动报幕限制
+            _cover_state.reset(cover_token)
             _unregister_invocation(group_id, task)
         messages_full = result.get("messages", [])
         # Only this round (exclude re-injected history) so cache is not duplicated.
         suffix = messages_full[len(prior) :]
+        # 在文字回复、语音兜底、历史写入分流前统一处理，不从模型的口头承诺推断启动。
+        notice = None
+        if cover_turn.started:
+            notice = _COVER_ACK
+        elif cover_turn.premature(extract_final_assistant_text(suffix)):
+            notice = "这轮还没有启动新的翻唱任务。"
+        if notice:
+            if suffix and isinstance(suffix[-1], AIMessage) and not suffix[-1].tool_calls:
+                suffix.pop()
+            suffix.append(AIMessage(content=notice))
+            messages_full[len(prior) :] = suffix
         if voice_turn and await self._ensure_voice_sent(group_id, suffix):
             # 最终回复已转成语音发出，告知调用方不要再发文字
             result["final_sent_as_voice"] = True
